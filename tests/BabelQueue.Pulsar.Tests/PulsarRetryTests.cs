@@ -101,6 +101,97 @@ public sealed class PulsarRetryTests
         }
     }
 
+    // ADR-0045 decision 1 before Accepts: a body Accepts refuses (data / trace_id / meta missing, schema_version 2, data not an object) that ALSO
+    // holds a lone surrogate escape in a member Decode does not read. The decoder's envelope carries that member as an unwritable element, so
+    // re-encoding it for the retry threw; on Exclusive/Failover the publish failure was nacked again with no counter advance (20 deliveries,
+    // 20 nacks, 0 acks). A poison retry re-publishes the empty envelope, so the bound holds and ends in a drop.
+    public static readonly string[] AcceptsRefusedLoneSurrogateBodies =
+    {
+        "{\"job\":\"urn:babel:orders:created\",\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1},\"x\":\"\\ud800\"}",
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":2},\"x\":\"\\ud800\"}",
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{},\"meta\":{\"id\":\"m1\",\"schema_version\":1},\"x\":[\"\\udc00\"]}",
+        "{\"job\":\"urn:babel:orders:created\",\"data\":null,\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1},\"x\":\"\\ud800\"}",
+        "{\"job\":\"urn:babel:orders:created\",\"data\":[],\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1},\"x\":\"\\ud800\"}",
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{},\"trace_id\":\"t1\",\"x\":\"\\ud800\"}",
+    };
+
+    [Fact]
+    public async Task ExclusiveRetryProducerNoDeadLetterProducerAnAcceptsRefusedBodyWithALoneSurrogateIsBoundedNotNackedForever()
+    {
+        var failures = new List<string>();
+        foreach (var body in AcceptsRefusedLoneSurrogateBodies)
+        {
+            var broker = new ExclusiveBroker();
+            broker.Queue.Enqueue(First(body));
+            var handled = 0;
+            var handlers = new Dictionary<string, BabelHandler> { [Urn] = (_, _, _) => { handled++; return Task.CompletedTask; } };
+            var consumer = new PulsarConsumer(
+                broker.Consumer().Object, handlers, new PulsarConsumerOptions { RetryProducer = broker.Producer().Object });
+
+            await Drain(broker, consumer, cap: 20);
+
+            if (handled != 0 || broker.Nacks != 0 || broker.Acks != 3 || broker.Queue.Count != 0 || broker.Published.Count != 2)
+            {
+                failures.Add($"{body} -> handled={handled} nacks={broker.Nacks} acks={broker.Acks} left={broker.Queue.Count} published={broker.Published.Count}");
+            }
+        }
+
+        Assert.Empty(failures);
+    }
+
+    [Fact]
+    public async Task ExclusiveRetryProducerAnAcceptsRefusedBodyWithoutASurrogateIsStillBoundedAndNeverReachesAHandler()
+    {
+        // The same class without the escape (the reviewer's control): re-encoded, still refused by Accepts, bounded.
+        var body = "{\"job\":\"urn:babel:orders:created\",\"data\":{},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":2}}";
+        var broker = new ExclusiveBroker();
+        broker.Queue.Enqueue(First(body));
+        var handled = 0;
+        var handlers = new Dictionary<string, BabelHandler> { [Urn] = (_, _, _) => { handled++; return Task.CompletedTask; } };
+        var consumer = new PulsarConsumer(
+            broker.Consumer().Object, handlers, new PulsarConsumerOptions { RetryProducer = broker.Producer().Object });
+
+        await Drain(broker, consumer, cap: 20);
+
+        Assert.Equal(0, handled);
+        Assert.Equal(0, broker.Nacks);
+        Assert.Equal(3, broker.Acks);
+        Assert.Empty(broker.Queue);
+    }
+
+    [Fact]
+    public async Task ExclusiveSubscriptionLoneSurrogateBodyWithNoDeadLetterProducerIsBoundedNeverReachesAHandlerAndIsNeverRepublishedAltered()
+    {
+        // ADR-0045 decision 1 + ADR-0044 decision 3: a body the core BodyVerdict rejects (a lone surrogate escape in a member Decode does
+        // not read, so Decode accepts it) with a RetryProducer and no dead-letter producer: the bounded retry republishes the EMPTY
+        // envelope, never the decoded one (which would be re-encoded altered and reach a handler, or fail to encode and nack forever).
+        var failures = new List<string>();
+        foreach (var body in PulsarSettleTests.LoneSurrogateBodies)
+        {
+            var broker = new ExclusiveBroker();
+            broker.Queue.Enqueue(First(body));
+            var handled = 0;
+            var handlers = new Dictionary<string, BabelHandler> { [Urn] = (_, _, _) => { handled++; return Task.CompletedTask; } };
+            var consumer = new PulsarConsumer(
+                broker.Consumer().Object, handlers, new PulsarConsumerOptions { RetryProducer = broker.Producer().Object });
+
+            await Drain(broker, consumer, cap: 20);
+
+            var republishedKeepsTheBody = broker.Published
+                .Select(w => Encoding.UTF8.GetString(w.Body))
+                .Any(text => text.Contains(Urn, StringComparison.Ordinal)
+                    || text.Contains("timestamp", StringComparison.Ordinal)
+                    || text.Contains("\\ud800", StringComparison.Ordinal)
+                    || text.Contains("\\udc00", StringComparison.Ordinal));
+            if (handled != 0 || broker.Nacks != 0 || broker.Acks != 3 || broker.Queue.Count != 0 || republishedKeepsTheBody)
+            {
+                failures.Add($"{body} -> handled={handled} nacks={broker.Nacks} acks={broker.Acks} left={broker.Queue.Count} altered={republishedKeepsTheBody}");
+            }
+        }
+
+        Assert.Empty(failures);
+    }
+
     [Fact]
     public async Task ExclusiveSubscriptionFailingHandlerIsBoundedAndDeadLettered()
     {

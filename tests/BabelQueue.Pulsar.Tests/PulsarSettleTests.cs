@@ -553,6 +553,124 @@ public sealed class PulsarSettleTests
         Assert.IsType<BabelQueueException>(reported);
     }
 
+    // ADR-0045 decision 1: a lone surrogate escape ANYWHERE in the body is poison. The first four positions are ones
+    // EnvelopeCodec.Decode reads (it throws); the rest it does not (unknown/forbidden member, urn next to a job): the core BodyVerdict catches them.
+    public static readonly string[] LoneSurrogateBodies =
+    {
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{\"v\":\"\\ud800\"},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1}}",
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{\"\\ud800\":1},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1}}",
+        "{\"job\":\"urn:babel:orders:created\\udc00\",\"data\":{},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1}}",
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{},\"trace_id\":\"t\\ud800x\",\"meta\":{\"id\":\"m1\",\"schema_version\":1}}",
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1},\"x\":\"\\ud800\"}",
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1},\"\\ud800\":1}",
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1},\"x\":[{\"k\":\"\\udc00\"}]}",
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1,\"x\":\"\\ud800\"}}",
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1},\"timestamp\":\"\\ud800\"}",
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1},\"urn\":\"\\ud800\"}",
+    };
+
+    public static IEnumerable<object[]> LoneSurrogateCases() => LoneSurrogateBodies.Select(b => new object[] { b });
+
+    [Theory]
+    [MemberData(nameof(LoneSurrogateCases))]
+    public async Task LoneSurrogateBodyIsPoisonNeverReachesTheHandlerAndIsWrappedUnchangedThenAcknowledged(string body)
+    {
+        // ADR-0045 (QA S1/S2): System.Text.Json cannot materialise a lone surrogate escape; Decode used to throw out of ReceiveAsync
+        // (and RunAsync), leaving the message unsettled. Anywhere in the body, not only where Decode reads.
+        var sent = new List<Sent>();
+        var consumer = ConsumerWith(Message(Encoding.UTF8.GetBytes(body)).Object);
+        var handled = 0;
+        Exception? reported = null;
+        var options = new PulsarConsumerOptions { DeadLetterProducer = Dlq(sent).Object, OnError = (e, _, _) => reported = e };
+
+        await new PulsarConsumer(consumer.Object, Counting(() => handled++), options).ReceiveAsync();
+
+        Assert.Equal(0, handled);
+        Assert.IsType<BabelQueueException>(reported);
+        Assert.DoesNotContain("..", reported!.Message, StringComparison.Ordinal);
+        var json = Assert.Single(sent).Json;
+        Assert.Equal(body, json.GetProperty("raw").GetString());
+        Assert.False(json.TryGetProperty("raw_encoding", out _));
+        Assert.Equal("poison", json.GetProperty("dead_letter").GetProperty("reason").GetString());
+        VerifyAcked(consumer, Times.Once());
+        VerifyRedelivered(consumer, Times.Never());
+    }
+
+    // Behaviour change (MINOR): the core BodyVerdict (the contract's identity_verdict rules, conformance) also rejects a known member of the
+    // wrong JSON type. These bodies decode and pass Accepts, so they used to reach the handler; the contract calls them poison.
+    public static readonly string[] ContractPoisonBodies =
+    {
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1},\"attempts\":\"1\"}",
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1},\"attempts\":1.0}",
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1,\"created_at\":\"2026-12-06T00:00:00Z\"}}",
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1,\"queue\":5}}",
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1},\"dead_letter\":5}",
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1},\"dead_letter\":{\"failed_at\":1.5}}",
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{\"n\":1e400},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1}}",
+        "{\"job\":\"urn:babel:orders:created\",\"trace_id\":5,\"data\":{},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1}}",
+    };
+
+    public static IEnumerable<object[]> ContractPoisonCases() => ContractPoisonBodies.Select(b => new object[] { b });
+
+    [Theory]
+    [MemberData(nameof(ContractPoisonCases))]
+    public async Task ABodyTheContractCallsPoisonIsPoisonEvenThoughTheCodecAcceptsIt(string body)
+    {
+        Assert.True(EnvelopeCodec.Accepts(EnvelopeCodec.Decode(body)), "premise: the codec accepts it, so only the body verdict can reject it");
+        var sent = new List<Sent>();
+        var consumer = ConsumerWith(Message(Encoding.UTF8.GetBytes(body)).Object);
+        var handled = 0;
+        Exception? reported = null;
+        var options = new PulsarConsumerOptions { DeadLetterProducer = Dlq(sent).Object, OnError = (e, _, _) => reported = e };
+
+        await new PulsarConsumer(consumer.Object, Counting(() => handled++), options).ReceiveAsync();
+
+        Assert.Equal(0, handled);
+        Assert.IsType<BabelQueueException>(reported);
+        Assert.DoesNotContain("..", reported!.Message, StringComparison.Ordinal);
+        var record = Assert.Single(sent);
+        var json = record.Json;
+        if (body.Contains("\"dead_letter\"", StringComparison.Ordinal))
+        {
+            Assert.Equal(body, json.GetProperty("raw").GetString()); // // ADR-0035 section 1: a strict JSON object without a top-level dead_letter member is spliced byte for byte, any other body is wrapped
+        }
+        else
+        {
+            Assert.StartsWith(body[..^1] + ",\"dead_letter\":", Encoding.UTF8.GetString(record.Payload), StringComparison.Ordinal);
+        }
+
+        Assert.Equal("poison", json.GetProperty("dead_letter").GetProperty("reason").GetString());
+        VerifyAcked(consumer, Times.Once());
+    }
+
+    [Fact]
+    public async Task LoneSurrogateBodyWithDeadLetteringOffIsRetriedThenDroppedLikeAnyPoisonBody()
+    {
+        var body = Encoding.UTF8.GetBytes(LoneSurrogateBodies[4]);
+        var first = ConsumerWith(Message(body, 0).Object);
+        await new PulsarConsumer(first.Object, new Dictionary<string, BabelHandler>()).ReceiveAsync();
+        VerifyRedelivered(first, Times.Once());
+        VerifyAcked(first, Times.Never());
+
+        var last = ConsumerWith(Message(body, 2).Object);
+        await new PulsarConsumer(last.Object, new Dictionary<string, BabelHandler>()).ReceiveAsync();
+        VerifyRedelivered(last, Times.Never());
+        VerifyAcked(last, Times.Once());
+    }
+
+    [Fact]
+    public async Task ValidSurrogatePairBodyIsNotPoison()
+    {
+        const string body = "{\"job\":\"urn:babel:orders:created\",\"data\":{\"v\":\"\\ud83d\\ude00\"},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1}}";
+        var consumer = ConsumerWith(Message(Encoding.UTF8.GetBytes(body)).Object);
+        var handled = 0;
+
+        await new PulsarConsumer(consumer.Object, Counting(() => handled++)).ReceiveAsync();
+
+        Assert.Equal(1, handled);
+        VerifyAcked(consumer, Times.Once());
+    }
+
     [Fact]
     public async Task NonObjectPoisonBodyIsWrappedWithItsOriginalText()
     {

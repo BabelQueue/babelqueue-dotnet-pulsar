@@ -171,21 +171,22 @@ public sealed class PulsarConsumer : IAsyncDisposable
 
         // Invalid UTF-8 is poison (a lenient decode would hand a corrupted payload to a handler).
         var text = StrictUtf8(message.Value());
-        var envelope = Reconcile(
-            text is null ? new Envelope(null, null, null, null, 0, null) : EnvelopeCodec.Decode(text),
-            attemptsProperty,
-            message.RedeliveryCount);
+        var (decoded, bodyRejection) = text is null
+            ? (new Envelope(null, null, null, null, 0, null), (string?)null)
+            : DecodeBody(text);
+        var envelope = Reconcile(decoded, attemptsProperty, message.RedeliveryCount);
 
         // Handler-before rejection (ADR-0036 decisions 2 and 4): a body that is not valid UTF-8, is not a JSON object,
         // has no valid job/urn identity, or is otherwise non-conformant can never reach a handler, and redelivering
         // it cannot change that: it takes the poison route instead of an endless nack.
-        if (text is null || !EnvelopeCodec.Accepts(envelope))
+        if (text is null || bodyRejection is not null || !EnvelopeCodec.Accepts(envelope))
         {
             await SettlePoisonAsync(
                 message,
                 envelope,
-                new BabelQueueException(text is null
-                    ? "Rejected a Pulsar message: the body is not valid UTF-8."
+                new BabelQueueException(
+                    text is null ? "Rejected a Pulsar message: the body is not valid UTF-8."
+                    : bodyRejection is not null ? "Rejected a Pulsar message: " + bodyRejection
                     : "Rejected a non-conformant BabelQueue envelope from Apache Pulsar."),
                 cancellationToken).ConfigureAwait(false);
             return;
@@ -246,6 +247,38 @@ public sealed class PulsarConsumer : IAsyncDisposable
     }
 
     /// <summary>
+    /// Decodes <paramref name="text"/> and applies the ADR-0045 decision 1 verdict: a lone UTF-16 surrogate escape ANYWHERE in the body is
+    /// poison. <see cref="EnvelopeCodec.Decode(string)"/> throws on one in a string it reads and silently carries one in a member it does
+    /// not read (an unknown or forbidden member, a <c>urn</c> next to a <c>job</c>), so the core's <see cref="BodyVerdict"/>, which reads
+    /// every string and member name, is consulted for a body Decode accepted. <c>Rejection</c> is null when the body is not rejected here
+    /// (a non-conformant envelope is still rejected by <see cref="EnvelopeCodec.Accepts(Envelope)"/>). A rejected body yields the empty
+    /// envelope: it is not an envelope the consumer may re-encode, retry or hand to a handler.
+    /// </summary>
+    private static (Envelope Envelope, string? Rejection) DecodeBody(string text)
+    {
+        Envelope envelope;
+        try
+        {
+            envelope = EnvelopeCodec.Decode(text);
+        }
+        catch (InvalidOperationException)
+        {
+            return (new Envelope(null, null, null, null, 0, null), "the body holds a lone UTF-16 surrogate escape.");
+        }
+
+        if (EnvelopeCodec.Accepts(envelope) && BodyVerdict.Classify(text) is { IsPoison: true } verdict)
+        {
+            // The empty envelope, not the decoded one: a body the verdict rejects is not an envelope the consumer reports or logs as
+            // one (the decoded one carries unread members as unwritable elements and has dropped the forbidden keys). The bounded retry
+            // of a poison body re-encodes the empty envelope whatever it is given (RetryAsync).
+            var cause = verdict.Cause ?? "the body is poison";
+            return (new Envelope(null, null, null, null, 0, null), cause.EndsWith('.') ? cause : cause + ".");
+        }
+
+        return (envelope, null);
+    }
+
+    /// <summary>
     /// ADR-0036 decision 1: the settle decision for a retryable outcome (<paramref name="reason"/> <c>failed</c> or
     /// <c>unknown_urn</c>). <c>counted = reconciled + 1</c>; below <c>MaxAttempts</c> the message is redelivered,
     /// otherwise it is dead-lettered (producer set) or acknowledged and dropped. Settles first, then reports.
@@ -260,7 +293,7 @@ public sealed class PulsarConsumer : IAsyncDisposable
         var counted = Counted(envelope.Attempts);
         if (counted < _maxAttempts)
         {
-            await RetryAsync(message, envelope, counted, cancellationToken).ConfigureAwait(false);
+            await RetryAsync(message, envelope, counted, reason == "poison", cancellationToken).ConfigureAwait(false);
         }
         else if (_deadLetterProducer is not null)
         {
@@ -320,9 +353,9 @@ public sealed class PulsarConsumer : IAsyncDisposable
     {
         if (_deadLetterProducer is null)
         {
-            Trace.TraceWarning(
-                $"BabelQueue.Pulsar: dropped a message from '{QueueName(message)}' on its first delivery: "
-                + $"unsupported {SchemaVersionProperty} property; dead-lettering is off.");
+            // ADR-0044 decision 2: a version-gated delivery with dead-lettering off is a terminal drop, reason dead_letter_disabled.
+            // The body is deliberately not decoded, so no meta_id / trace_id.
+            WarnTerminalDrop("dead_letter_disabled", message, envelope.Meta?.Id, envelope.TraceId, Counted(envelope.Attempts));
             await AcknowledgeAsync(message, cancellationToken).ConfigureAwait(false);
         }
         else
@@ -384,7 +417,7 @@ public sealed class PulsarConsumer : IAsyncDisposable
     /// <c>RedeliveryCount</c> (Shared, Key_Shared).
     /// </summary>
     private async Task RetryAsync(
-        IMessage<byte[]> message, Envelope envelope, int counted, CancellationToken cancellationToken)
+        IMessage<byte[]> message, Envelope envelope, int counted, bool poison, CancellationToken cancellationToken)
     {
         if (_retryProducer is null)
         {
@@ -400,9 +433,13 @@ public sealed class PulsarConsumer : IAsyncDisposable
                 [AttemptsProperty] = counted.ToString(CultureInfo.InvariantCulture),
             };
             // The copy carries the body re-encoded by the SDK codec with attempts = counted, not the original bytes (ADR-0036
-            // decision 1, Go parity); for a poison body that is the (empty) envelope the decoder produced. The original bytes
-            // are not kept on this path (dead-lettering is off for a poison body here and the bound ends in a drop).
-            var payload = Encoding.UTF8.GetBytes(EnvelopeCodec.Encode(envelope with { Attempts = counted }));
+            // decision 1, Go parity). For a poison body that is always the EMPTY envelope (broker-bindings §5.5: "a poison body that
+            // is an empty envelope, so its original bytes are not kept on the retry path"), never the decoded one: whatever the
+            // decoder produced for a body the consumer rejects (an envelope Accepts refused, one the body verdict refused) carries
+            // unread members as unwritable elements, and re-encoding it either alters the body or throws (a publish failure that
+            // is nacked again, with no counter advance on Exclusive/Failover: an unbounded loop). The bound ends in a drop.
+            var retried = poison ? new Envelope(null, null, null, null, 0, null) : envelope;
+            var payload = Encoding.UTF8.GetBytes(EnvelopeCodec.Encode(retried with { Attempts = counted }));
             var metadata = new MessageMetadata();
             foreach (var property in properties)
             {
@@ -484,17 +521,38 @@ public sealed class PulsarConsumer : IAsyncDisposable
             message);
     }
 
+    /// <summary>
+    /// The terminal drop of a retryable outcome that reached the attempt cap with dead-lettering off (ADR-0044 decision 2): handler
+    /// failure and poison body on the bounded retry path are <c>exhausted</c>, an unmapped URN is <c>unknown_urn</c>.
+    /// </summary>
     private void DropExhausted(IMessage<byte[]> message, Envelope envelope, string reason, int counted)
+        => WarnTerminalDrop(
+            reason == "unknown_urn" ? "unknown_urn" : "exhausted",
+            message,
+            envelope.Meta?.Id,
+            envelope.TraceId,
+            counted);
+
+    /// <summary>
+    /// The terminal-drop warning (ADR-0044 decision 2): exactly one <see cref="Trace.TraceWarning(string)"/> record of <c>key=value</c>
+    /// pairs, <c>reason</c>, <c>meta_id</c>, <c>trace_id</c>, <c>queue</c>, <c>attempts</c>. <c>meta_id</c> / <c>trace_id</c> are empty when
+    /// the body is not an envelope. A failing trace listener never reaches the settle path.
+    /// </summary>
+    private void WarnTerminalDrop(string reason, IMessage<byte[]> message, string? metaId, string? traceId, int attempts)
     {
-        var detail = reason switch
+        var text = string.Create(
+            CultureInfo.InvariantCulture,
+            $"BabelQueue.Pulsar: terminal drop, no dead-letter producer is configured: reason={reason} meta_id={metaId} "
+            + $"trace_id={traceId} queue={QueueName(message)} attempts={attempts}");
+        try
         {
-            "unknown_urn" => "no handler is mapped for its URN",
-            "poison" => "it is a poison body",
-            _ => "its handler kept failing",
-        };
-        Trace.TraceWarning(
-            $"BabelQueue.Pulsar: dropped a message from '{QueueName(message)}' (id '{envelope.Meta?.Id}', reason '{reason}') after "
-            + $"{counted} of {_maxAttempts} deliveries: {detail}; dead-lettering is off.");
+            Trace.TraceWarning(text);
+        }
+#pragma warning disable CA1031 // A failing warning sink must never reach the settle path.
+        catch (Exception)
+#pragma warning restore CA1031
+        {
+        }
     }
 
     /// <summary>Reports a failure to <c>OnError</c> after the message was settled; a throwing hook is swallowed.</summary>
