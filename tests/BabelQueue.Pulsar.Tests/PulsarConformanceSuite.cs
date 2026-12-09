@@ -273,10 +273,7 @@ internal static class PulsarConformanceSuite
         var deadLetterOn = testCase.GetProperty("dead_letter").GetString() == "on";
         var writeFails = testCase.TryGetProperty("dlq_write", out var w) && w.GetString() == "fails";
         var expect = testCase.GetProperty("expect");
-        // This consumer's `off` means no DLQ writer exists, so outcome_no_writer (where present) is the expectation there.
-        var outcome = !deadLetterOn && expect.TryGetProperty("outcome_no_writer", out var nw)
-            ? nw.GetString()!
-            : expect.GetProperty("outcome").GetString()!;
+        var outcome = expect.GetProperty("outcome").GetString()!;
         var properties = new Dictionary<string, string> { ["bq-job"] = Urn, ["bq-schema-version"] = "2" };
         if (testCase.TryGetProperty("bq_attempts", out var bq))
         {

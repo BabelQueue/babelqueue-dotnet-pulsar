@@ -151,7 +151,7 @@ dotnet test
 ```
 
 The DotPulsar `IProducer` / `IConsumer` / `IMessage` interfaces are mocked with Moq — no
-Pulsar, no network. The vendored conformance suite (v1.8.0) is run too; set `BQ_CONFORMANCE_RESULTS=/path/results.json` to
+Pulsar, no network. The vendored conformance suite (v1.13.0) is run too; set `BQ_CONFORMANCE_RESULTS=/path/results.json` to
 get the `results.json` of the run. xUnit; analyzers run as errors; ≥90% line coverage enforced.
 
 ## License
