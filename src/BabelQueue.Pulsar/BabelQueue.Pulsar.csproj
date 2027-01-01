@@ -16,16 +16,16 @@
 
     <!-- NuGet package metadata -->
     <PackageId>BabelQueue.Pulsar</PackageId>
-    <Version>1.6.0</Version>
+    <Version>1.6.1</Version>
     <Authors>Muhammet Şafak</Authors>
     <Company>BabelQueue</Company>
-    <Description>Apache Pulsar transport for BabelQueue — a canonical-envelope publisher and a URN-routed consumer over DotPulsar, on the framework-agnostic core.</Description>
+    <Description>BabelQueue: cross-language queue jobs over one strict, versioned JSON envelope, no PHP serialize() — Apache Pulsar transport for .NET.</Description>
     <PackageProjectUrl>https://babelqueue.com</PackageProjectUrl>
     <RepositoryUrl>https://github.com/BabelQueue/babelqueue-dotnet-pulsar</RepositoryUrl>
     <RepositoryType>git</RepositoryType>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <PackageReadmeFile>README.md</PackageReadmeFile>
-    <PackageTags>babelqueue;pulsar;apache-pulsar;dotpulsar;queue;polyglot;messaging</PackageTags>
+    <PackageTags>babelqueue;queue;message-queue;polyglot;cross-language;interoperability;message-envelope;json;messaging;microservices;dotnet;apache-pulsar;pulsar;dotpulsar</PackageTags>
     <Copyright>Copyright (c) 2026 Muhammet Şafak</Copyright>
     <IncludeSymbols>true</IncludeSymbols>
     <SymbolPackageFormat>snupkg</SymbolPackageFormat>
